@@ -39,6 +39,14 @@
   .note { color: var(--muted); font-size: 13px; }
   ol { margin: 6px 0 0 18px; padding: 0; } li { margin: 3px 0; }
   .pick { font-size: 12px; color: var(--muted); }
+  .cmp { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr); gap: 14px; margin-top: 10px; align-items: start; }
+  .cmp canvas { width: 100%; border-radius: 6px; border: 1px solid var(--line); background: #120f0b; }
+  .diff { display: grid; grid-template-columns: minmax(0, 1fr) 120px 92px; gap: 8px; align-items: center; font-size: 13px; margin: 3px 0; }
+  .bar { position: relative; height: 8px; background: var(--panel2); border-radius: 4px; }
+  .bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+  .bar::after { content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: var(--muted); }
+  .diff .t { color: var(--muted); text-align: right; }
+  @media (max-width: 900px) { .cmp { grid-template-columns: 1fr 1fr; } .cmpTab { grid-column: 1 / -1; } }
   .sel { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; font-size: 14px; max-width: 100%; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } .colors { grid-template-columns: 1fr 1fr 1fr; } }
 </style>
@@ -119,6 +127,25 @@
         <li>Ajuste no jogo o que a foto não captura bem: barba, idade, roupa e maquiagem.</li>
       </ol>
       O resultado é uma semelhança aproximada: os rostos do CK3 são estilizados e só alguns traços podem ser medidos numa foto de frente.
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>5. Comparar com o jogo</h2>
+    <div class="note">Depois de colar o DNA no jogo, tire um print do criador de personagem com o rosto <b>de frente</b> (aproxime com a roda do mouse) e envie aqui. O site mede o rosto do jogo do mesmo jeito que mediu a foto e mostra o que ficou diferente. <b>Corrigir DNA</b> ajusta os traços; cole o DNA novo no jogo e repita 2 ou 3 vezes.</div>
+    <div class="row">
+      <button class="small" id="gameBtn" disabled>Enviar print do jogo</button>
+      <input type="file" id="gameFile" accept="image/*" hidden>
+      <span class="status" id="gameStatus">Primeiro envie a foto e gere o DNA.</span>
+    </div>
+    <div class="cmp" id="cmp" hidden>
+      <div><div class="note">Foto</div><canvas id="cmpPhoto"></canvas></div>
+      <div><div class="note">Jogo</div><canvas id="cmpGame"></canvas></div>
+      <div class="cmpTab">
+        <div class="note" style="margin-bottom:6px">Diferença de cada traço (jogo em relação à foto). Barra no meio = igual.</div>
+        <div id="diffs"></div>
+        <div class="row"><button class="main" id="fixBtn">Corrigir DNA</button><span class="status" id="fixStatus"></span></div>
+      </div>
     </div>
   </section>
 </main>
@@ -305,6 +332,9 @@ async function analyze(img) {
     const m = ft.f(n.P);
     state.z[ft.id] = Math.max(-3, Math.min(3, (m - ft.base) / ft.sd));
   }
+  state.target = { ...state.z };   // o que a foto mediu: o alvo das correções
+  state.round = 0; $('cmp').hidden = true; $('gameBtn').disabled = false;
+  $('gameStatus').textContent = 'Cole o DNA no jogo e envie um print do rosto.';
   state.skinRaw = col.skin; skinMatch(); state.colors.hair = nearest('hair', col.hair); state.colors.eye = nearest('eye', col.eye);
   const turn = Math.abs(n.P[454].x + n.P[234].x) / (n.P[454].x - n.P[234].x);
   const askSex = state.sex ? '' : ' Agora escolha o sexo do personagem.';
@@ -367,13 +397,15 @@ $('skinLight').addEventListener('input', e => { state.skinLight = +e.target.valu
 $('intensity').addEventListener('input', e => { state.intensity = +e.target.value; $('intensityV').textContent = Math.round(state.intensity * 100) + '%'; buildDna(); });
 
 // ---------------- traços (sliders) ----------------
+// os controles vão de -100 a +100 = -SLMAX a +SLMAX desvios; o jogo suaviza os genes, então as correções podem passar de 3
+const SLMAX = 6;
 function renderGenes() {
   $('genes').innerHTML = FEATURES.map(ft => {
-    const v = Math.round(state.z[ft.id] / 3 * 100);
+    const v = Math.round(state.z[ft.id] / SLMAX * 100);
     return `<span>${ft.name}</span><input type="range" min="-100" max="100" value="${v}" data-f="${ft.id}" aria-label="${ft.name}"><span class="v" id="v_${ft.id}">${v > 0 ? '+' : ''}${v}</span>`;
   }).join('');
   $('genes').querySelectorAll('input').forEach(inp => inp.addEventListener('input', () => {
-    const v = +inp.value; state.z[inp.dataset.f] = v / 100 * 3;
+    const v = +inp.value; state.z[inp.dataset.f] = v / 100 * SLMAX;
     $('v_' + inp.dataset.f).textContent = (v > 0 ? '+' : '') + v; buildDna();
   }));
 }
@@ -432,7 +464,77 @@ $('copy').addEventListener('click', async () => {
 });
 
 redrawPalettes();
-window.__ck3dna = { state, analyze, FEATURES, buildDna, normalize };
+// ---------------- comparar com um print do jogo ----------------
+// Procura o rosto na imagem inteira; se for pequeno (print de tela cheia), procura em pedaços.
+function detectAny(canvas) {
+  const W = canvas.width, H = canvas.height;
+  let r = landmarker.detect(canvas);
+  if (r.faceLandmarks && r.faceLandmarks.length) return r.faceLandmarks[0];
+  const tmp = document.createElement('canvas'), tctx = tmp.getContext('2d');
+  for (const k of [0.6, 0.45, 0.32]) {
+    const s = Math.round(Math.min(W, H) * k), step = Math.round(s / 2);
+    for (let y0 = 0; y0 + s <= H + step - 1; y0 += step) for (let x0 = 0; x0 + s <= W + step - 1; x0 += step) {
+      const x = Math.min(x0, W - s), y = Math.min(y0, H - s);
+      tmp.width = s; tmp.height = s; tctx.drawImage(canvas, x, y, s, s, 0, 0, s, s);
+      r = landmarker.detect(tmp);
+      if (r.faceLandmarks && r.faceLandmarks.length) return r.faceLandmarks[0].map(p => ({ x: (p.x * s + x) / W, y: (p.y * s + y) / H, z: p.z * s / W }));
+    }
+  }
+  return null;
+}
+// recorta o rosto (pelos pontos) e desenha no canvas de comparação, todos com a mesma altura
+function drawFace(target, src, px) {
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const p of px) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  const w = x1 - x0, h = y1 - y0; x0 -= w * 0.25; x1 += w * 0.25; y0 -= h * 0.35; y1 += h * 0.15;
+  const c = $(target), H = 360, W = Math.round(H * (x1 - x0) / (y1 - y0));
+  c.width = W; c.height = H;
+  c.getContext('2d').drawImage(src, x0, y0, x1 - x0, y1 - y0, 0, 0, W, H);
+}
+function renderDiffs() {
+  const g = state.gameZ;
+  $('diffs').innerHTML = FEATURES.map(ft => {
+    const d = g[ft.id] - state.target[ft.id], a = Math.min(1, Math.abs(d) / 3) * 50;
+    const col = Math.abs(d) < 0.5 ? 'var(--good)' : Math.abs(d) < 1.2 ? 'var(--gold)' : 'var(--bad)';
+    const txt = Math.abs(d) < 0.5 ? 'igual' : (d > 0 ? 'maior no jogo' : 'menor no jogo');
+    return `<div class="diff"><span>${ft.name}</span><span class="bar"><i style="background:${col};${d >= 0 ? 'left:50%' : 'right:50%'};width:${a}%"></i></span><span class="t">${txt}</span></div>`;
+  }).join('');
+}
+async function loadGame(f) {
+  if (!f || !f.type.startsWith('image/')) { $('gameStatus').textContent = 'Esse arquivo não é uma imagem.'; return; }
+  if (!landmarker) { $('gameStatus').textContent = 'O detector de rosto ainda está carregando.'; return; }
+  $('gameStatus').textContent = 'Procurando o rosto no print…';
+  const img = await createImageBitmap(f);
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; c.getContext('2d').drawImage(img, 0, 0);
+  await new Promise(r => setTimeout(r, 30));
+  let lm = null;
+  try { lm = detectAny(c); } catch (e) { console.error(e); }
+  if (!lm) { $('gameStatus').textContent = 'Não encontrei o rosto no print. Aproxime mais o rosto no jogo (roda do mouse) e tire outro print, de frente.'; return; }
+  const n = normalize(lm, c.width, c.height);
+  state.gameZ = {};
+  for (const ft of FEATURES) state.gameZ[ft.id] = (ft.f(n.P) - ft.base) / ft.sd;
+  const sc = state.img.width / $('photo').width;   // os pontos da foto estão na escala do quadro da página
+  drawFace('cmpPhoto', state.img, state.pts.px.map(p => ({ x: p.x * sc, y: p.y * sc }))); drawFace('cmpGame', c, n.px);
+  renderDiffs(); $('cmp').hidden = false; $('fixBtn').disabled = false; $('fixStatus').textContent = '';
+  const off = FEATURES.filter(ft => Math.abs(state.gameZ[ft.id] - state.target[ft.id]) >= 0.5).length;
+  $('gameStatus').textContent = off ? `${off} traço(s) ainda diferentes da foto.` : 'O rosto do jogo já está bem próximo da foto.';
+}
+$('gameBtn').addEventListener('click', () => $('gameFile').click());
+$('gameFile').addEventListener('change', e => { loadGame(e.target.files[0]); e.target.value = ''; });
+$('fixBtn').addEventListener('click', () => {
+  if (!state.gameZ) return;
+  // move cada traço na direção que falta; o jogo suaviza os genes, então o passo é quase o erro inteiro
+  for (const ft of FEATURES) {
+    const err = state.target[ft.id] - state.gameZ[ft.id];
+    if (Math.abs(err) >= 0.3) state.z[ft.id] = Math.max(-SLMAX, Math.min(SLMAX, state.z[ft.id] + 0.8 * err));
+  }
+  state.round = (state.round || 0) + 1;
+  renderGenes(); buildDna();
+  $('fixBtn').disabled = true;
+  $('fixStatus').textContent = `DNA corrigido (rodada ${state.round}). Copie, cole no jogo e envie um print novo.`;
+});
+
+window.__ck3dna = { state, analyze, FEATURES, buildDna, normalize, loadGame, detectAny };
 loadDetector();
 </script>
 </body>
