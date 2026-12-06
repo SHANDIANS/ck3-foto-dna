@@ -62,6 +62,12 @@
       <button class="chip" data-sex="female">Feminino</button>
     </div>
     <div class="row">
+      <span class="note">Sobrancelhas:</span>
+      <button class="chip" data-brow="low">Finas</button>
+      <button class="chip on" data-brow="avg">Médias</button>
+      <button class="chip" data-brow="high">Grossas</button>
+    </div>
+    <div class="row">
       <span class="note">Exagero dos traços:</span>
       <input type="range" id="intensity" min="0.3" max="2" step="0.1" value="1" style="accent-color:var(--gold)">
       <span id="intensityV" class="note">100%</span>
@@ -102,7 +108,8 @@
         <li>Clique em <b>Copiar DNA</b>.</li>
         <li>No CK3, abra o <b>Criador de Personagem</b> (Ruler Designer) e vá na aparência.</li>
         <li>Clique em <b>Colar DNA</b>. O rosto e as cores são aplicados.</li>
-        <li>Ajuste no jogo o que a foto não captura bem: penteado, barba, idade e roupa.</li>
+        <li><b>O personagem vai aparecer careca:</b> isso é normal. O criador de personagem não pega o cabelo do DNA. Vá em <b>Cabelo → Estilo de Cabelo</b> e escolha o penteado (a cor do cabelo já vem certa).</li>
+        <li>Ajuste no jogo o que a foto não captura bem: barba, idade, roupa e maquiagem.</li>
       </ol>
       O resultado é uma semelhança aproximada: os rostos do CK3 são estilizados e só alguns traços podem ser medidos numa foto de frente.
     </div>
@@ -136,7 +143,7 @@ async function loadDetector() {
 }
 
 // ---------------- estado ----------------
-const state = { sex: null, skinLight: 0.55, skinRaw: null, intensity: 1, z: {}, colors: { skin: null, hair: null, eye: null }, pick: 'hair', img: null, pts: null };
+const state = { sex: null, brow: 'avg', skinLight: 0.55, skinRaw: null, intensity: 1, z: {}, colors: { skin: null, hair: null, eye: null }, pick: 'hair', img: null, pts: null };
 let pendingImg = null;
 
 // ---------------- paletas ----------------
@@ -330,6 +337,9 @@ document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click'
 document.querySelectorAll('[data-sex]').forEach(b => b.addEventListener('click', () => {
   state.sex = b.dataset.sex; document.querySelectorAll('[data-sex]').forEach(x => x.classList.toggle('on', x === b)); buildDna();
 }));
+document.querySelectorAll('[data-brow]').forEach(b => b.addEventListener('click', () => {
+  state.brow = b.dataset.brow; document.querySelectorAll('[data-brow]').forEach(x => x.classList.toggle('on', x === b)); buildDna();
+}));
 $('skinLight').addEventListener('input', e => { state.skinLight = +e.target.value; skinMatch(); redrawPalettes(); buildDna(); });
 $('intensity').addEventListener('input', e => { state.intensity = +e.target.value; $('intensityV').textContent = Math.round(state.intensity * 100) + '%'; buildDna(); });
 
@@ -380,6 +390,8 @@ function buildDna() {
       }
       continue;
     }
+    if (name === 'gene_eyebrows_shape') { lines.push(geneLine(name, `avg_spacing_${state.brow}_thickness`, 128, `avg_spacing_${state.brow}_thickness`, 128)); continue; }
+    if (name === 'gene_eyebrows_fullness') { lines.push(geneLine(name, `layer_2_${state.brow}_thickness`, 200, `layer_2_${state.brow}_thickness`, 200)); continue; }
     if (name === 'gene_age') { const am = val.match(/^"(\w+)"/); const t = am ? am[1] : 'old_1'; lines.push(geneLine(name, t, 0, t, 0)); continue; }
     lines.push(`${name}={ ${val} }`);
   }
