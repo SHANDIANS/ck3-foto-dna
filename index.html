@@ -417,7 +417,13 @@ function srgb2lab([r, g, b]) {
 for (const k in PAL) PAL[k].lab = PAL[k].arr.map(srgb2lab);
 function nearest(name, rgb) {
   const P = PAL[name], L = srgb2lab(rgb); let best = 0, bd = 1e9;
-  for (let i = 0; i < P.lab.length; i++) { const q = P.lab[i]; const d = (q[0] - L[0]) ** 2 + (q[1] - L[1]) ** 2 + (q[2] - L[2]) ** 2; if (d < bd) { bd = d; best = i; } }
+  // olhos escuros saem quase pretos na foto e caíam num azul-petróleo escuro da paleta.
+  // Íris escura sem tom azul/verde claro = castanho: só considera os tons quentes da paleta.
+  const hue = Math.atan2(L[2], L[1]) * 180 / Math.PI, chroma = Math.hypot(L[1], L[2]);
+  const darkBrown = name === 'eye' && L[0] < 45 && (chroma < 10 || (hue > 10 && hue < 110));
+  for (let i = 0; i < P.lab.length; i++) { const q = P.lab[i];
+    if (darkBrown && !(q[1] > 2 && q[2] > 4)) continue;
+    const d = (q[0] - L[0]) ** 2 + (q[1] - L[1]) ** 2 + (q[2] - L[2]) ** 2; if (d < bd) { bd = d; best = i; } }
   return { gx: best % P.g, gy: Math.floor(best / P.g) };
 }
 function drawPalette(name, canvasId) {
