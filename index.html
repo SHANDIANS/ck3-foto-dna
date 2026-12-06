@@ -92,6 +92,7 @@
       <label class="note" for="beardSel" id="beardLbl" hidden data-t="beardL">Barba:</label>
       <select id="beardSel" class="sel" hidden></select>
     </div>
+    <div class="note" id="hairAuto" hidden></div>
     <div class="row">
       <span class="note" data-t="browL">Sobrancelhas:</span>
       <button class="chip" data-brow="low" data-t="browLow">Finas</button>
@@ -338,6 +339,7 @@ const MSG = {
   gameReady: ['Cole o DNA no jogo e envie um print do rosto.', 'Paste the DNA in game and upload a screenshot of the face.'],
   hairNone: ['Não definir (o jogo deixa careca)', 'Not set (the game leaves it bald)'],
   sexFirst: ['Escolha o sexo primeiro', 'Choose the sex first'], beardNone: ['Sem barba', 'No beard'],
+  hairAuto: ['Penteado, barba e cor do cabelo escolhidos pela foto. O jogo não tem todos os cortes: troque acima se preferir outro.', 'Hairstyle, beard and hair color picked from the photo. The game does not have every cut: change it above if you prefer another.'],
 };
 const FEAT_EN = { aspect: 'Long vs wide face', eyeDist: 'Distance between the eyes', eyeSize: 'Eye size', eyeOpen: 'Eyes open vs closed',
   eyeTilt: 'Eye tilt', eyeLevel: 'Eye height on the face', brow: 'Eyebrow height', forehead: 'Forehead height', noseW: 'Nose width',
@@ -389,14 +391,23 @@ async function loadDetector() {
     });
     setStatus(tr('ready'), 'ok');
     if (pendingImg) analyze(pendingImg);
+    // detector de cabelo (opcional): se não carregar, o site continua funcionando com o penteado padrão
+    try {
+      segmenter = await vision.ImageSegmenter.createFromOptions(files, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite' },
+        runningMode: 'IMAGE', outputCategoryMask: false, outputConfidenceMasks: true,
+      });
+      if (state.pts && state.img) { hairFromPhoto(); redrawPalettes(); buildDna(); }
+    } catch (e) { console.warn('hair segmenter', e); }
   } catch (e) {
     console.error(e);
     setStatus(tr('detFail'), 'err');
   }
 }
+let segmenter = null;
 
 // ---------------- estado ----------------
-const state = { sex: null, hair: '', beard: '', brow: 'avg', skinLight: 0.55, skinRaw: null, intensity: 1, z: {}, colors: { skin: null, hair: null, eye: null }, pick: 'hair', img: null, pts: null };
+const state = { sex: null, hair: '', beard: '', brow: 'avg', skinLight: 0.55, skinRaw: null, skinT: [0.74, 1, 1.22], auto: null, intensity: 1, z: {}, colors: { skin: null, hair: null, eye: null }, pick: 'hair', img: null, pts: null };
 let pendingImg = null;
 
 // ---------------- paletas ----------------
@@ -421,9 +432,11 @@ function nearest(name, rgb) {
   // Íris escura sem tom azul/verde claro = castanho: só considera os tons quentes da paleta.
   const hue = Math.atan2(L[2], L[1]) * 180 / Math.PI, chroma = Math.hypot(L[1], L[2]);
   const darkBrown = name === 'eye' && L[0] < 45 && (chroma < 10 || (hue > 10 && hue < 110));
+  // pele: o vermelho é o que mais aparece no jogo, então errar no vermelho pesa o dobro
+  const wa = name === 'skin' ? 4 : 1;
   for (let i = 0; i < P.lab.length; i++) { const q = P.lab[i];
     if (darkBrown && !(q[1] > 2 && q[2] > 4)) continue;
-    const d = (q[0] - L[0]) ** 2 + (q[1] - L[1]) ** 2 + (q[2] - L[2]) ** 2; if (d < bd) { bd = d; best = i; } }
+    const d = (q[0] - L[0]) ** 2 + wa * (q[1] - L[1]) ** 2 + (q[2] - L[2]) ** 2; if (d < bd) { bd = d; best = i; } }
   return { gx: best % P.g, gy: Math.floor(best / P.g) };
 }
 function drawPalette(name, canvasId) {
@@ -470,6 +483,10 @@ const FEATURES = [
   { id: 'jawW', name: 'Largura da mandíbula', f: P => (P[288].x - P[58].x) / (P[454].x - P[234].x), base: 0.877, sd: 0.05, genes: [['gene_jaw_width', 1]] },
 ];
 
+// Quanto o jogo sai "a mais" em cada medida com o DNA igual à foto (média de prints do criador de personagem).
+// O DNA inicial já desconta isso; "Corrigir DNA" cuida do resto.
+const BIAS = { mouthPos: 0.5, jawW: 0.5, mouthW: -0.5, eyeLevel: -0.3, forehead: -0.4, brow: 0.2, chinH: 0.2, chinW: 0.2 };
+
 function normalize(lm, W, H) {
   const px = lm.map(p => ({ x: p.x * W, y: p.y * H }));
   // centro de cada olho = meio entre os dois cantos (o mesmo usado nas medidas de referência)
@@ -506,11 +523,71 @@ function skinSample(ctx, px, ipd) {
   return [0, 1, 2].map(k => Math.round(sel.reduce((s, p) => s + p[k], 0) / sel.length));
 }
 // Fotos costumam ter mais luz do que a cor "real" da pele que o jogo usa: escurece antes de comparar.
+// O jogo também deixa a pele bem mais avermelhada do que a cor da paleta (medido em prints do criador de personagem):
+// skinT compensa isso, tirando vermelho e pondo azul sem mudar o claro/escuro. "Corrigir DNA" ajusta skinT pelo print.
+const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+const gam = v => Math.round(255 * Math.min(1, Math.max(0, v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055)));
+const lumL = c => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 function skinMatch() {
   if (!state.skinRaw) return;
-  const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
-  const gam = v => Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055));
-  state.colors.skin = nearest('skin', state.skinRaw.map(v => gam(Math.min(1, lin(v) * state.skinLight))));
+  const l = state.skinRaw.map(lin), t = l.map((v, i) => v * state.skinT[i]), k = lumL(l) / lumL(t) * state.skinLight;
+  state.colors.skin = nearest('skin', t.map(v => gam(v * k)));
+}
+// o cabelo no jogo brilha e parece mais claro do que a cor da paleta: escurece um pouco antes de escolher
+function hairMatch(rgb) { return nearest('hair', rgb.map(v => gam(lin(v) * 0.7))); }
+
+// ---------------- cabelo e barba na foto ----------------
+// O detector de cabelo marca cada pixel com a chance de ser cabelo. As medidas usam o rosto como régua
+// (unidade = distância entre os olhos; y cresce para baixo; 0 = altura dos olhos).
+const HAIR = {
+  female: { long: 'female_hair_western_02', medium: 'female_hair_western_05', bun: 'female_hair_western_03', bigBun: 'female_hair_western_06', short: 'female_hair_western_05', volume: 'female_hair_sub_saharan_01' },
+  male: { long: 'male_hair_western_07', medium: 'male_hair_western_05', short: 'male_hair_western_09', veryShort: 'male_hair_western_03', volume: 'male_hair_sub_saharan_02' },
+};
+function hairFromPhoto() {
+  if (!segmenter || !state.pts) return;
+  const c = $('photo'), ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(state.img, 0, 0, c.width, c.height);
+  let conf;
+  try { conf = segmenter.segment(c).confidenceMasks[1].getAsFloat32Array(); } catch (e) { console.warn(e); overlay(); return; }
+  const n = state.pts, P = n.P, W = c.width, H = c.height, d = ctx.getImageData(0, 0, W, H).data;
+  const co = Math.cos(-n.ang), si = Math.sin(-n.ang);
+  const cx = (n.px[33].x + n.px[133].x + n.px[362].x + n.px[263].x) / 4, cy = (n.px[33].y + n.px[133].y + n.px[362].y + n.px[263].y) / 4;
+  const half = (P[454].x - P[234].x) / 2;
+  let cnt = 0, minY = 1e9, maxY = -1e9, maxX = 0, side = 0, beardPx = 0, edge = false; const cols = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const p = conf[y * W + x]; if (p < 0.5) continue;
+    const dx = x - cx, dy = y - cy, u = (dx * co - dy * si) / n.ipd, v = (dx * si + dy * co) / n.ipd;
+    cnt++; minY = Math.min(minY, v); maxY = Math.max(maxY, v); maxX = Math.max(maxX, Math.abs(u));
+    if (v > P[1].y && Math.abs(u) > half) side++;
+    if (v > P[2].y && v < P[152].y && Math.abs(u) < half * 0.8) beardPx++;
+    if (y >= H - 2) edge = true;
+    if (p > 0.8) cols.push([d[(y * W + x) * 4], d[(y * W + x) * 4 + 1], d[(y * W + x) * 4 + 2]]);
+  }
+  const a2 = n.ipd * n.ipd, m = {
+    area: cnt / a2, top: P[10].y - minY, below: edge ? 9 : maxY - P[152].y, side: maxX - half, sideA: side / a2, beard: beardPx / a2,
+  };
+  // cor do cabelo: a faixa do meio (sem brilho e sem sombra) dos pixels com certeza de ser cabelo
+  if (cols.length > 50) {
+    cols.sort((p, q) => lumL(p) - lumL(q));
+    const sel = cols.slice(Math.floor(cols.length * 0.25), Math.floor(cols.length * 0.65));
+    state.colors.hair = hairMatch([0, 1, 2].map(k => Math.round(sel.reduce((s, p) => s + p[k], 0) / sel.length)));
+  }
+  // penteado
+  const f = HAIR.female, mm = HAIR.male, auto = { metrics: m };
+  if (m.area < 0.6) { auto.female = f.long; auto.male = ''; }   // quase sem cabelo: careca (ou lenço/chapéu na foto)
+  else if (m.below > 0.9) { auto.female = f.long; auto.male = mm.long; }
+  else if (m.below > -0.3 || m.sideA > 0.4) { auto.female = f.medium; auto.male = mm.medium; }
+  else if (m.side > 0.9 && m.top > 1.5) { auto.female = f.volume; auto.male = mm.volume; }
+  else { auto.female = m.top > 1.9 ? f.bigBun : m.top > 1.35 ? f.bun : f.short; auto.male = m.top < 0.95 ? mm.veryShort : mm.short; }
+  // barba: pelos que o detector de cabelo marca no queixo; senão, queixo e buço bem mais escuros que as bochechas (barba por fazer)
+  const Lab = i => srgb2lab(sampleAt(ctx, n.px[i].x, n.px[i].y, Math.max(2, n.ipd * 0.06)))[0];
+  const avg = l => l.reduce((s, i) => s + Lab(i), 0) / l.length;
+  const shade = avg([50, 280, 205, 425]) - (avg([199, 175, 200, 421, 201]) + avg([164, 167, 393])) / 2;
+  m.shade = shade;
+  auto.beard = m.beard > 1.2 && m.below > 0.3 ? 'male_beard_western_06' : m.beard > 0.3 ? 'male_beard_western_01' : shade >= 10 ? 'male_beard_western_03' : '';
+  state.auto = auto;
+  if (state.sex) { applyAutoHair(); fillHairOptions(); }
+  overlay();
 }
 function autoColors(ctx, px, ipd, ang) {
   const r = Math.max(2, ipd * 0.07);
@@ -558,9 +635,13 @@ async function analyze(img) {
     state.z[ft.id] = Math.max(-3, Math.min(3, (m - ft.base) / ft.sd));
   }
   state.target = { ...state.z };   // o que a foto mediu: o alvo das correções
+  // o rosto "médio" do jogo não é igual ao do MediaPipe: desconta a diferença medida em prints do jogo
+  for (const ft of FEATURES) state.z[ft.id] = Math.max(-SLMAX, Math.min(SLMAX, state.target[ft.id] - (BIAS[ft.id] || 0)));
+  state.skinT = [0.74, 1, 1.22];
   state.round = 0; $('cmp').hidden = true; $('gameBtn').disabled = false;
   $('gameStatus').textContent = tr('gameReady');
-  state.skinRaw = col.skin; skinMatch(); state.colors.hair = nearest('hair', col.hair); state.colors.eye = nearest('eye', col.eye);
+  state.skinRaw = col.skin; skinMatch(); state.colors.hair = hairMatch(col.hair); state.colors.eye = nearest('eye', col.eye);
+  state.auto = null; hairFromPhoto();
   const turn = Math.abs(n.P[454].x + n.P[234].x) / (n.P[454].x - n.P[234].x);
   const askSex = state.sex ? '' : tr('askSex');
   setStatus((turn > 0.12 ? tr('turned') : tr('found')) + askSex, turn > 0.12 || askSex ? '' : 'ok');
@@ -600,22 +681,30 @@ document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click'
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function fillHairOptions() {
   const list = DATA.hairstyles[state.sex] || [], prefer = state.sex === 'female' ? 'female_hair_western_02' : 'male_hair_western_02';
-  if (!list.some(([k]) => k === state.hair)) state.hair = list.some(([k]) => k === prefer) ? prefer : (list[0] ? list[0][0] : '');
+  // '' (careca) só vale se foi escolhido (pela pessoa ou pela foto); penteado do outro sexo é trocado
+  if (state.hair ? !list.some(([k]) => k === state.hair) : !state.hairNone) state.hair = list.some(([k]) => k === prefer) ? prefer : (list[0] ? list[0][0] : '');
   const nm = a => esc(isEn() ? (a[2] || a[1]) : a[1]);
   const byName = l => isEn() ? [...l].sort((a, b) => nm(a).localeCompare(nm(b))) : l;
   $('hairSel').innerHTML = `<option value="">${tr('hairNone')}</option>` +
     byName(list).map(a => `<option value="${esc(a[0])}"${a[0] === state.hair ? ' selected' : ''}>${nm(a)}</option>`).join('');
   const male = state.sex === 'male';
+  $('hairAuto').hidden = !state.auto; $('hairAuto').textContent = tr('hairAuto');
   $('beardSel').hidden = !male; $('beardLbl').hidden = !male;
   if (!male) state.beard = '';
   $('beardSel').innerHTML = `<option value="">${tr('beardNone')}</option>` +
     byName(DATA.beards.male).map(a => `<option value="${esc(a[0])}"${a[0] === state.beard ? ' selected' : ''}>${nm(a)}</option>`).join('');
 }
-$('hairSel').addEventListener('change', e => { state.hair = e.target.value; buildDna(); });
+$('hairSel').addEventListener('change', e => { state.hair = e.target.value; state.hairNone = !state.hair; buildDna(); });
 $('beardSel').addEventListener('change', e => { state.beard = e.target.value; buildDna(); });
+// penteado e barba que o detector achou na foto
+function applyAutoHair() {
+  if (!state.auto || !state.sex) return;
+  state.hair = state.auto[state.sex]; state.hairNone = !state.hair;
+  state.beard = state.sex === 'male' ? state.auto.beard : '';
+}
 document.querySelectorAll('[data-sex]').forEach(b => b.addEventListener('click', () => {
   state.sex = b.dataset.sex; document.querySelectorAll('[data-sex]').forEach(x => x.classList.toggle('on', x === b));
-  fillHairOptions(); buildDna();
+  applyAutoHair(); fillHairOptions(); buildDna();
 }));
 document.querySelectorAll('[data-brow]').forEach(b => b.addEventListener('click', () => {
   state.brow = b.dataset.brow; document.querySelectorAll('[data-brow]').forEach(x => x.classList.toggle('on', x === b)); buildDna();
@@ -740,6 +829,7 @@ async function loadGame(f) {
   const n = normalize(lm, c.width, c.height);
   state.gameZ = {};
   for (const ft of FEATURES) state.gameZ[ft.id] = (ft.f(n.P) - ft.base) / ft.sd;
+  try { state.gameSkin = skinSample(c.getContext('2d', { willReadFrequently: true }), n.px, n.ipd); } catch (e) { state.gameSkin = null; }
   const sc = state.img.width / $('photo').width;   // os pontos da foto estão na escala do quadro da página
   drawFace('cmpPhoto', state.img, state.pts.px.map(p => ({ x: p.x * sc, y: p.y * sc }))); drawFace('cmpGame', c, n.px);
   renderDiffs(); $('cmp').hidden = false; $('fixBtn').disabled = false; $('fixStatus').textContent = '';
@@ -755,13 +845,20 @@ $('fixBtn').addEventListener('click', () => {
     const err = state.target[ft.id] - state.gameZ[ft.id];
     if (Math.abs(err) >= 0.3) state.z[ft.id] = Math.max(-SLMAX, Math.min(SLMAX, state.z[ft.id] + 0.8 * err));
   }
+  // tom da pele: compara só a proporção entre vermelho, verde e azul (a luz do jogo e da foto são diferentes,
+  // então o claro/escuro fica com o controle "Luz da foto")
+  if (state.gameSkin && state.skinRaw) {
+    const g = state.gameSkin.map(lin), p = state.skinRaw.map(lin), gy = lumL(g), py = lumL(p);
+    state.skinT = state.skinT.map((t, i) => Math.max(0.4, Math.min(2.2, t * ((p[i] / py) / (g[i] / gy)) ** 0.8)));
+    skinMatch(); redrawPalettes();
+  }
   state.round = (state.round || 0) + 1;
   renderGenes(); buildDna();
   $('fixBtn').disabled = true;
   $('fixStatus').textContent = tr('fixed', state.round);
 });
 
-window.__ck3dna = { state, analyze, FEATURES, buildDna, normalize, loadGame, detectAny, setLang };
+window.__ck3dna = { state, analyze, FEATURES, buildDna, normalize, loadGame, detectAny, setLang, skinSample, autoColors, srgb2lab, nearest, PAL, hairFromPhoto, lm: () => landmarker, seg: () => segmenter };
 applyLang(); setStatus(tr('loading'));
 loadDetector();
 </script>
